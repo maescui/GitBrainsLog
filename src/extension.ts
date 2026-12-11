@@ -11,9 +11,10 @@ import { MergePanel } from './merge';
 import { DialogWindow } from './dialog';
 import { fontAttrs, fontSettings } from './fonts';
 import { FileIconsFeed, watchFileIcons } from './fileIcons';
+import { tabIcon } from './tabIcon';
 import {
-  scanDepth, commitsPerPage, mergeArgs, autoBranchColor, DEFAULT_FOLDER_COLORS, validateSetting, mergeLogs,
-  samePath, pathInside, safeRepoPath, nestedRepos, pickMainRef, SerialQueue, Generation, watchSpecs, nonce as newNonce, escAttr,
+  scanDepth, commitsPerPage, datePattern, mergeArgs, autoBranchColor, DEFAULT_FOLDER_COLORS, validateSetting, mergeLogs,
+  samePath, pathInside, safeRepoPath, nestedRepos, pickPinnedRef, pinnedBranchNames, pinnedBranchList, SerialQueue, Generation, watchSpecs, nonce as newNonce, escAttr,
 } from './core';
 
 const SCHEME = 'jbgit';
@@ -338,7 +339,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
     if (this.editor && this.editor !== panel) { panel.dispose(); this.editor.reveal(); return; }
     this.editor = panel;
     const media = this.media();
-    panel.iconPath = vscode.Uri.joinPath(media, 'icon.svg');
+    panel.iconPath = tabIcon(media);
     panel.webview.options = { enableScripts: true, localResourceRoots: [media] };
     this.loadLog(panel.webview);
     panel.webview.onDidReceiveMessage(m => this.route(panel.webview, m));
@@ -585,12 +586,13 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
         const inList = new Set(list.map(c => c.hash));
         list = list.map(c => ({ ...c, parents: c.parents.filter(p => inList.has(p)) }));
       }
-      // La rama principal de cada repo (main o master): su línea va en el carril de la izquierda
-      const mainTips = included.flatMap(r => {
-        const m = pickMainRef(r.refs, r.defaultRemote());
-        return m ? [r.id(m.hash)] : [];
+      // La rama fijada de cada repo (ver pinnedBranchNames): su línea va en el carril de la izquierda
+      const pinNames = pinnedBranchNames(cfg);
+      const pinTips = included.flatMap(r => {
+        const pin = pickPinnedRef(r.refs, r.defaultRemote(), pinNames);
+        return pin ? [r.id(pin.hash)] : [];
       });
-      const graph = computeGraph(list, this.longEdges(), this.branchColorFn(included), mainTips);
+      const graph = computeGraph(list, this.longEdges(), this.branchColorFn(included), pinTips);
       const favs = this.favoriteSets();
       this.post({
         type: 'data',
@@ -625,6 +627,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
         longEdges: this.longEdges(),
         hasMore,
         dateFormat: cfg.get<string>('dateFormat', 'absolute'),
+        dateFormatPattern: datePattern(cfg),
         commits: list.map((c, i) => ({ ...c, g: graph[i] })),
       });
       await this.refreshChanges();
@@ -959,7 +962,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
         this.extraCommits += commitsPerPage(vscode.workspace.getConfiguration('jbGit'));
         return this.refresh();
       case 'selectCommit':
-        return this.sendDetails(m.hash);
+        return this.sendDetails(m.hash, m.base);
       case 'openFileDiff':
         return this.openCommitFileDiff(m.hash, m.parent ?? null, m.file as FileChange);
       case 'openFile': {
@@ -1041,17 +1044,30 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
     }
   }
 
-  private async sendDetails(id: string) {
+  /**
+   * Detalles para el panel del Log. Con baseId (dos commits seleccionados), los archivos que
+   * cambian de base (el más antiguo) a id. hash y base van arriba en la respuesta para que el
+   * webview la case con lo que pidió.
+   */
+  private async sendDetails(id: string, baseId?: string) {
     const d = this.decode(id);
     if (!d) { return; }
+    const reply = { hash: id, base: baseId || null };
     try {
+      if (baseId) {
+        const b = this.decode(baseId);
+        if (b?.repo !== d.repo) { throw new Error('Select two commits of the same repository to compare them.'); }
+        const files = await d.repo.git.getChangedFiles(b.hash, d.hash);
+        this.post({ type: 'details', ...reply, details: { compare: true, hash: id, base: baseId, files, repo: d.repo.idx, repoName: d.repo.name } });
+        return;
+      }
       const details = await d.repo.git.getCommitDetails(d.hash);
       this.post({
-        type: 'details',
+        type: 'details', ...reply,
         details: { ...details, sha: details.hash, hash: id, parents: details.parents.map(p => d.repo.id(p)), repo: d.repo.idx, repoName: d.repo.name },
       });
     } catch (e: any) {
-      this.post({ type: 'details', details: null, hash: id, error: e.message });
+      this.post({ type: 'details', ...reply, details: null, error: e.message });
     }
   }
 
@@ -1341,9 +1357,23 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
       }
 
       case 'newTag': {
+        // Como el diálogo New Tag de JetBrains: nombre y mensaje opcional. tag.gpgSign se lee
+        // mientras el usuario escribe; la firma la sigue decidiendo git con su configuración.
+        const signing = repo.git.run(['config', '--type=bool', 'tag.gpgSign']).then(v => v.trim() === 'true', () => false);
         const name = await this.askName(`New tag on ${short}`);
-        if (name) { return this.exec(repo, ['tag', name, hash]); }
-        return;
+        if (!name) { return; }
+        const sign = await signing;
+        const message = await vscode.window.showInputBox({
+          title: `New tag '${name}'`,
+          prompt: sign ? 'Message (optional). Leave empty to use the tag name; the tag is signed.'
+            : 'Message (optional). Leave empty for a lightweight tag.',
+        });
+        if (message === undefined) { return; }
+        // Un tag firmado necesita mensaje: si no lo hay, el nombre
+        const msg = message.trim() || (sign ? name : '');
+        const args = ['tag', name, hash];
+        if (msg) { args.splice(1, 0, '-m', msg); }
+        return this.exec(repo, args, sign ? `Creating signed tag '${name}'…` : undefined);
       }
     }
   }
@@ -1747,9 +1777,12 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
       type: 'settings',
       values: {
         dateFormat: c.get<string>('dateFormat', 'absolute'),
+        dateFormatPattern: datePattern(c),
         maxCommits: commitsPerPage(c),
         repositoryScanMaxDepth: scanDepth(c),
         autoStage: c.get<boolean>('autoStage', true),
+        graphPinBranch: c.get<boolean>('graphPinBranch', true),
+        graphPinnedBranch: pinnedBranchList(c),
         protectedBranches: c.get<string[]>('protectedBranches', ['main', 'master']),
         folderColors: c.get<Record<string, string>>('folderColors', DEFAULT_FOLDER_COLORS),
         branchColors: c.get<Record<string, string>>('branchColors', {}),
@@ -2720,6 +2753,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
     const css = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
     const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.js'));
     const icons = webview.asWebviewUri(vscode.Uri.joinPath(media, 'fileicons.js'));
+    const dates = webview.asWebviewUri(vscode.Uri.joinPath(media, 'dateformat.js'));
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2810,6 +2844,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
 </div>
 <div id="menu-root"></div>
 <script nonce="${nonce}" src="${icons}"></script>
+<script nonce="${nonce}" src="${dates}"></script>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
 </html>`;

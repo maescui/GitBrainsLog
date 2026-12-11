@@ -477,6 +477,10 @@ input[type="text"]:focus { border-color: var(--vscode-focusBorder); }
 .meta { color: var(--muted); line-height: 1.6; }
 .meta .hash { color: var(--vscode-foreground); }
 .meta a, .meta .link-btn { color: var(--vscode-textLink-foreground); }
+.meta .cmp-commit { margin-top: 4px; }
+.meta .cmp-label { display: inline-block; min-width: 3em; }
+.meta .cmp-subject { color: var(--vscode-foreground); }
+.meta .cmp-by { padding-left: 3em; }
 .meta .refs-line { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 10px; }
 
 /* ---------- menú contextual ---------- */

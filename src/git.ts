@@ -110,6 +110,11 @@ export interface LocalChange {
 /** Combinaciones XY de `git status` que indican un conflicto sin resolver. */
 const CONFLICT_XY = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
+// Sin GIT_EDITOR ni GIT_SEQUENCE_EDITOR heredados: mandan sobre los -c core.editor/sequence.editor
+// que pone run(), y con un vim de por medio git se quedaría colgado sin terminal.
+const { GIT_EDITOR: _e, GIT_SEQUENCE_EDITOR: _s, ...INHERITED_ENV } = process.env;
+const GIT_ENV = { ...INHERITED_ENV, GIT_TERMINAL_PROMPT: '0' };
+
 export class Git {
   constructor(public readonly root: string) {}
 
@@ -148,8 +153,10 @@ export class Git {
     return new Promise((resolve, reject) => {
       const child = execFile(
         'git',
-        args,
-        { cwd: this.root, maxBuffer: 256 * 1024 * 1024, encoding: 'utf8', timeout, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+        // Sin terminal, un editor (vim…) dejaría el proceso colgado: mejor que falle. Un -c posterior
+        // (p. ej. core.editor=true del rebase interactivo) lo sigue pudiendo cambiar.
+        ['-c', 'core.editor=false', ...args],
+        { cwd: this.root, maxBuffer: 256 * 1024 * 1024, encoding: 'utf8', timeout, env: GIT_ENV },
         (err, stdout, stderr) => {
           if (err) {
             reject(new Error((stderr || err.message).trim()));

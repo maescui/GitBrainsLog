@@ -777,6 +777,44 @@ describe('carpetas en Local Changes (repos anidados, enlaces a carpetas): sin EI
   });
 });
 
+describe('detalles con dos commits seleccionados: la diferencia entre ellos', () => {
+  test('lista los archivos que cambian del más antiguo al más nuevo', async () => {
+    const r = newRepo();
+    const c1 = r.head();
+    r.commit('c2', { 'a.txt': 'a2\n', 'd.txt': 'd\n' });
+    r.commit('c3', { 'b.txt': 'b3\n' });
+    r.git('rm', '-q', 'c.txt'); const c4 = r.commit('c4');
+    const p = await open(r.root);
+    const from = p.posted.length;
+    await p.send({ type: 'selectCommit', hash: `0:${c4}`, base: `0:${c1}` });
+    const m = await p.waitFor('details', { from, pred: x => x.base === `0:${c1}` });
+    assert.equal(m.hash, `0:${c4}`, 'hash y base arriba, para casar la respuesta con la petición');
+    assert.deepEqual([m.details.compare, m.details.hash, m.details.base], [true, `0:${c4}`, `0:${c1}`]);
+    assert.deepEqual(Object.fromEntries(m.details.files.map((f: any) => [f.path, f.status])), { 'a.txt': 'M', 'b.txt': 'M', 'c.txt': 'D', 'd.txt': 'A' });
+  });
+
+  test('dos commits de repos distintos: error, no los detalles de uno', async () => {
+    const r1 = newRepo(), r2 = newRepo();
+    const p = await open(r1.root, r2.root);
+    const from = p.posted.length;
+    await p.send({ type: 'selectCommit', hash: `0:${r1.head()}`, base: `1:${r2.head()}` });
+    const m = await p.waitFor('details', { from });
+    assert.equal(m.details, null);
+    assert.match(m.error, /same repository/);
+  });
+
+  test('sin base: los detalles de un solo commit, como siempre', async () => {
+    const r = newRepo();
+    const c2 = r.commit('c2', { 'a.txt': 'a2\n' });
+    const p = await open(r.root);
+    const from = p.posted.length;
+    await p.send({ type: 'selectCommit', hash: `0:${c2}` });
+    const { details: d, base } = await p.waitFor('details', { from, pred: m => m.details?.hash === `0:${c2}` });
+    assert.deepEqual([d.compare, base], [undefined, null]);
+    assert.deepEqual(d.files.map((f: any) => f.path), ['a.txt']);
+  });
+});
+
 describe('grafo: la rama principal en la columna de la izquierda', () => {
   /** Columna del grafo de cada commit del último log, por mensaje. */
   const colsOf = (p: Panel) => Object.fromEntries((lastOf(p, 'data').commits as any[]).map(c => [c.subject, c.g.col]));
