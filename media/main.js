@@ -77,6 +77,10 @@
   let searchPending = false;  // hay una búsqueda pedida sin contestar
   let searchSeq = 0;          // número de la última pedida: las respuestas de otras se descartan
   let searchTimer = 0;
+  let searchPick = null;      // { hash, q }: commit elegido por el usuario con la búsqueda puesta (al borrarla, el cursor se queda en él) y el texto, en minúsculas, con el que lo eligió
+  let pickPending = false;    // pasó a la lista (Enter o ↓) antes de que git contestara: se elige lo que salga
+  let revealing = null;       // commit al que ir (ese, o el de una rama), mientras la extensión carga el log hasta llegar a él
+  let missedTip = null;       // último commit de una rama al que no se pudo llegar (filtros, demasiado antiguo): al repetir, se pasa al siguiente repo
   let branchSearch = '';
   let selectedTreeKey = null;          // último nodo pulsado del árbol (ancla de Shift+clic)
   let selectedTreeKeys = new Set();    // nodos seleccionados (Ctrl/Shift+clic selecciona varias ramas)
@@ -172,6 +176,8 @@
     undo: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 3 2.5 6l3 3"/><path d="M2.5 6H10a3.5 3.5 0 0 1 0 7H6"/></svg>',
     palette: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M8 1.75a6.25 6.25 0 1 0 0 12.5c.9 0 1.3-.6 1.1-1.3-.3-.9.2-1.7 1.2-1.7h1.4c1.5 0 2.55-1.15 2.55-2.6C14.25 4.6 11.5 1.75 8 1.75Z"/><circle cx="4.9" cy="7.2" r=".9" fill="currentColor" stroke="none"/><circle cx="7.2" cy="4.6" r=".9" fill="currentColor" stroke="none"/><circle cx="10.4" cy="5.2" r=".9" fill="currentColor" stroke="none"/></svg>',
     keyboard: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8.5" rx="1.5"/><path d="M4 6.6h.01M6.3 6.6h.01M8.6 6.6h.01M10.9 6.6h.01M4.5 10h7"/></svg>',
+    // Punto de mira: ir en el log al commit de una rama
+    target: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="4.7"/><path d="M8 1.2v3.4M8 11.4v3.4M1.2 8h3.4M11.4 8h3.4"/></svg>',
     search: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.6 3.6"/></svg>',
     log: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="4" cy="4" r="1.6"/><circle cx="4" cy="12" r="1.6"/><path d="M4 5.6v4.8M8 4h6.5M8 8h6.5M8 12h6.5"/></svg>',
     gear: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M6.9 1.5h2.2l.4 1.8 1.3.6 1.6-1 1.5 1.5-1 1.6.6 1.3 1.8.4v2.2l-1.8.4-.6 1.3 1 1.6-1.5 1.5-1.6-1-1.3.6-.4 1.8H6.9l-.4-1.8-1.3-.6-1.6 1-1.5-1.5 1-1.6-.6-1.3-1.8-.4V6.9l1.8-.4.6-1.3-1-1.6 1.5-1.5 1.6 1 1.3-.6z"/><circle cx="8" cy="8" r="2.2"/></svg>',
@@ -531,6 +537,23 @@
     if (search.trim()) { requestSearch(0); }
     const refiltered = filterChanging;
     filterChanging = false;
+    if (refiltered) { missedTip = null; }
+    let reached = false;   // este log trae el commit al que había que ir
+    if (revealing) {
+      // Se pidió cargar el log hasta un commit (el elegido en la búsqueda o el de una rama). Si este log es otro (un
+      // refresco que ya estaba en marcha), la selección no se toca hasta que llegue el pedido
+      const target = revealing;
+      reached = m.commits.some(c => c.hash === target);
+      if (!reached && m.revealed !== target) { filterChanging = refiltered; return; }
+      revealing = null;
+      missedTip = reached ? null : target;
+      if (reached) {
+        // La búsqueda se quita ahora, que ya se sabe que se llega: si no, se queda como estaba
+        if (!indexByHash.has(target)) { clearSearch(); }
+        if (selected !== target) { selected = target; selSet = new Set([target]); }
+        setSearchPick(target);
+      } else if (!search.trim()) { setSearchPick(null); }
+    }
     // La selección múltiple se conserva con los commits que sigan en el log
     selSet = new Set([...selSet].filter(h => indexByHash.has(h)));
     const keepMulti = selSet.size > 1 && !!selected && selSet.has(selected);
@@ -538,13 +561,11 @@
       // El commit seleccionado ya no está (o no había): arriba del todo, en el HEAD o el primero
       if (refiltered) { listEl.scrollTop = 0; }
       const first = firstHeadInView() || view[0];
-      select(first ? first.hash : null, { scroll: true });
-    } else if (refiltered) {
-      // Al poner o quitar un filtro, el foco se queda en el mismo commit, centrado
-      centerOn(selected);
-      select(selected, { scroll: false, force: true, multi: keepMulti });
+      select(first ? first.hash : null, { scroll: true, auto: true });
     } else {
-      select(selected, { scroll: false, force: true, multi: keepMulti });
+      // Al poner o quitar un filtro, el foco se queda en el mismo commit, centrado; y al ir a uno, en él
+      if (refiltered || reached) { centerOn(selected); }
+      select(selected, { scroll: false, force: true, multi: keepMulti, auto: true });
     }
   }
 
@@ -619,11 +640,65 @@
     searchPending = false;
     searchHits = { q, commits: m.commits || [], truncated: !!m.truncated, error: m.error };
     applySearch();
-    // Si el commit seleccionado sigue en la lista, se queda; si no, el primero
-    if (!selected || !indexByHash.has(selected)) {
+    // Al ampliar la búsqueda, si lo elegido ya no sale, deja de contar (al acortarla, sí cuenta)
+    if (searchPick && !indexByHash.has(searchPick.hash) && !searchPick.q.startsWith(q)) { setSearchPick(null); }
+    selectPickOrFirst();
+    if (pickPending) { acceptSearchSelection(); }
+  }
+
+  /** Selecciona el commit elegido, si está en la lista; si no, se queda el seleccionado y, si tampoco está, el primero. */
+  function selectPickOrFirst() {
+    if (searchPick && selected !== searchPick.hash && indexByHash.has(searchPick.hash)) {
+      select(searchPick.hash, { scroll: true, auto: true });
+    } else if (!selected || !indexByHash.has(selected)) {
       listEl.scrollTop = 0;
-      if (view[0]) { select(view[0].hash); }
+      if (view[0]) { select(view[0].hash, { auto: true }); }
     }
+  }
+
+  /** Recuerda el commit elegido con la búsqueda puesta (sin búsqueda, o con null, ninguno). */
+  function setSearchPick(hash) {
+    const q = search.trim().toLowerCase();
+    searchPick = q && hash ? { hash, q } : null;
+    pickPending = false;
+  }
+
+  /** Pasar del buscador a la lista es elegir lo que está seleccionado en ella o, si git no ha contestado, lo que salga. */
+  function acceptSearchSelection() {
+    if (selected && indexByHash.has(selected)) { setSearchPick(selected); }
+    else { pickPending = searchPending; }
+  }
+
+  /** Quita la búsqueda sin mover el cursor. */
+  function clearSearch() {
+    search = logSearch.value = '';
+    setSearchPick(null);
+    requestSearch();
+    applySearch();
+  }
+
+  /**
+   * Dónde queda el cursor al cambiar el texto de la búsqueda: en el commit que eligió el usuario
+   * mientras buscaba (aunque los resultados de en medio, al borrar letra a letra, no lo tuvieran);
+   * si no eligió ninguno, en el seleccionado, y si no está en la lista, en el primero.
+   */
+  function settleSearchSelection() {
+    const q = search.trim().toLowerCase();
+    const cleared = !q;
+    revealing = null;
+    pickPending = false;
+    // Con otro texto (ni más corto ni más largo que aquel con el que se eligió) es otra búsqueda
+    if (searchPick && !q.startsWith(searchPick.q) && !searchPick.q.startsWith(q)) { setSearchPick(null); }
+    if (searchPick && cleared && !indexByHash.has(searchPick.hash) && data && data.hasMore) {
+      // Es más antiguo que lo cargado: la extensión carga el log hasta él (sigue en onData)
+      revealing = searchPick.hash;
+      if (selected !== revealing) { select(revealing, { auto: true }); }
+      vscode.postMessage({ type: 'revealCommit', hash: revealing });
+      return;
+    }
+    selectPickOrFirst();
+    if (cleared) { setSearchPick(null); }
+    centerOn(selected);
   }
 
   function applySearch(keepScroll = true) {
@@ -999,9 +1074,13 @@
     renderRows(true);
   }
 
-  /** opts.multi: conserva selSet (selección múltiple); si no, la selección queda en este commit. */
+  /**
+   * opts.multi: conserva selSet (selección múltiple); si no, la selección queda en este commit.
+   * opts.auto: lo selecciona la página (al llegar datos o cambiar la búsqueda), no el usuario.
+   */
   function select(hash, opts = {}) {
     selected = hash;
+    if (!opts.auto) { setSearchPick(hash); revealing = null; }
     if (!opts.multi) { selSet = new Set(hash ? [hash] : []); selAnchor = hash; }
     if (opts.scroll && hash != null && indexByHash.has(hash)) {
       const i = indexByHash.get(hash);
@@ -1156,13 +1235,15 @@
     if (searchHits && searchHits.q !== search.trim().toLowerCase()) { searchHits = null; }
     requestSearch();
     applySearch();
-    // Si el commit seleccionado sigue en la lista, se queda centrado en él; si no, arriba del todo
-    if (selected && indexByHash.has(selected)) { centerOn(selected); }
-    else { listEl.scrollTop = 0; if (view[0]) { select(view[0].hash); } }
+    settleSearchSelection();
   });
   logSearch.addEventListener('keydown', e => {
     if (e.key === 'Escape') { logSearch.value = ''; logSearch.dispatchEvent(new Event('input')); }
-    if (e.key === 'ArrowDown' || e.key === 'Enter') { e.preventDefault(); listEl.focus(); }
+    if (e.key === 'ArrowDown' || e.key === 'Enter') {
+      e.preventDefault();
+      acceptSearchSelection();
+      listEl.focus();
+    }
   });
 
   // Iconos SVG en vez de caracteres (‹ › ⟳), cuyo tamaño y alineación dependen de la fuente
@@ -1602,6 +1683,8 @@
       node(depth, `${twisty(open(key))}<span class="ico-folder"${fc ? ` data-fc="${esc(fc)}"` : ''}>${icon}</span><span class="label">${esc(label)}</span>${count ? `<span class="hint">${count}</span>` : ''}`,
         `data-key="${esc(key)}" data-folder="1"`, selectedTreeKeys.has(key) ? 'selected' : '');
 
+    const goTip = what => `<button class="icon-btn goto-tip" tabindex="-1" title="Go to ${what} in Log" aria-label="Go to ${what} in Log">${ICON.target}</button>`;
+
     // fc: carpeta con color más cercana que contiene la rama (para su icono si no se usa el del grafo)
     const leaf = (r, label, depth, fc = '') => {
       const isCur = !!r.current;
@@ -1619,7 +1702,7 @@
       const where = r.common ? '' : `<span class="hint repo-hint" title="${esc(r.repoNames)}">(${esc(r.repoNames)})</span>`;
       // La rama actual lleva la marca HEAD al lado (en lugar de un nodo HEAD aparte)
       const head = isCur && r.type === 'local' ? '<span class="head-badge" title="HEAD: the checked-out branch">HEAD</span>' : '';
-      return node(depth, `<span class="twisty"></span>${icon}<span class="label" title="${esc(r.name)}${r.common ? (data.multi ? ` — in all ${data.repos.filter(x => x.included).length} repositories` : '') : ` (${esc(r.repoNames)})`}">${esc(label)}</span>${head}${r.protected ? `<span class="ico-lock" title="Protected branch: it cannot be deleted">${ICON.lock}</span>` : ''}${sync.length ? `<span class="hint">${sync.join(' ')}</span>` : ''}${where}`,
+      return node(depth, `<span class="twisty"></span>${icon}<span class="label" title="${esc(r.name)}${r.common ? (data.multi ? ` — in all ${data.repos.filter(x => x.included).length} repositories` : '') : ` (${esc(r.repoNames)})`}">${esc(label)}</span>${head}${r.protected ? `<span class="ico-lock" title="Protected branch: it cannot be deleted">${ICON.lock}</span>` : ''}${sync.length ? `<span class="hint">${sync.join(' ')}</span>` : ''}${where}${goTip(`'${esc(r.name)}'`)}`,
         `data-key="${esc(r.key)}" data-ref="${esc(r.key)}"`, cls);
     };
 
@@ -1641,11 +1724,11 @@
     if (open('local')) {
       // HEAD separado (sin rama) en algún repo: una fila HEAD al principio de Local, ya que
       // no hay rama a la que ponerle la marca
-      const detached = data.repos.filter(x => x.included && x.head.hash && !x.head.branch);
+      const detached = detachedRepos();
       if (detached.length && !q) {
         const headCls = [selectedTreeKeys.has('HEAD') ? 'selected' : '', data.filterRef === 'HEAD' ? 'filtered' : ''].join(' ');
         const at = detached.map(x => (data.multi ? `${x.name}: ` : '') + shortId(x.head.hash)).join(', ');
-        html += node(1, `<span class="twisty"></span><span class="ico-head">${ICON.head}</span><span class="label" title="HEAD is not on a branch">HEAD (detached at ${esc(at)})</span>`, 'data-key="HEAD" data-ref="HEAD"', headCls);
+        html += node(1, `<span class="twisty"></span><span class="ico-head">${ICON.head}</span><span class="label" title="HEAD is not on a branch">HEAD (detached at ${esc(at)})</span>${goTip('HEAD')}`, 'data-key="HEAD" data-ref="HEAD"', headCls);
       }
       // La rama actual va arriba del todo, fuera de su carpeta y con su nombre completo
       for (const r of locals.filter(x => x.current)) { html += leaf(r, r.name, 1); }
@@ -1707,9 +1790,17 @@
       return;
     }
     const key = n.getAttribute('data-key');
+    const selectOnly = () => { selectedTreeKey = key; selectedTreeKeys = new Set([key]); };
+    // Punto de mira de la fila: selecciona la rama y va a su commit en el log
+    if (/** @type {HTMLElement} */ (e.target).closest('.goto-tip')) {
+      selectOnly();
+      markTreeSelection(); updateActionBar();
+      // El segundo clic de un doble clic no cuenta: con varios repos pasaría al commit del siguiente
+      if (e.detail <= 1) { goToTip(key); }
+      return;
+    }
     if (n.hasAttribute('data-folder')) {
-      selectedTreeKey = key;
-      selectedTreeKeys = new Set([key]);
+      selectOnly();
       if (ui.expanded.has(key)) { ui.expanded.delete(key); } else { ui.expanded.add(key); }
       saveUi();
       renderTree();
@@ -1728,8 +1819,7 @@
       const a = nodes.indexOf(selectedTreeKey), b = nodes.indexOf(key);
       selectedTreeKeys = new Set(a < 0 || b < 0 ? [key] : nodes.slice(Math.min(a, b), Math.max(a, b) + 1));
     } else {
-      selectedTreeKeys = new Set([key]);
-      selectedTreeKey = key;
+      selectOnly();
     }
     // Sin repintar el árbol: si el nodo cambia entre los dos clics, el navegador no lanza dblclick
     markTreeSelection();
@@ -1740,7 +1830,7 @@
   }
   treeEl.addEventListener('dblclick', e => {
     const n = /** @type {HTMLElement} */ (e.target).closest('.tnode[data-ref]');
-    if (!n || !data) { return; }
+    if (!n || !data || /** @type {HTMLElement} */ (e.target).closest('.goto-tip')) { return; }
     const ref = n.getAttribute('data-ref');
     const node = data.tree.find(x => x.key === ref);
     // Rama de solo algunos repos: también se filtra Paths por esos repos
@@ -1935,12 +2025,52 @@
     if (b) { gotoCommit(b.getAttribute('data-goto')); }
   });
 
-  /** Selecciona un commit de la lista y le da el foco; con opts.center lo centra (saltos lejanos). */
+  /** Selecciona un commit de la lista y le da el foco (salvo opts.keepFocus); con opts.center lo centra (saltos lejanos). */
   function gotoCommit(hash, opts = {}) {
     if (!indexByHash.has(hash)) { return; }
     select(hash, { scroll: !opts.center });
     if (opts.center) { centerOn(hash); }
-    listEl.focus();
+    if (!opts.keepFocus) { listEl.focus(); }
+  }
+  /** Repos del log con el HEAD separado: los de la fila HEAD del árbol. */
+  function detachedRepos() { return data.repos.filter(r => r.included && r.head.hash && !r.head.branch); }
+  /**
+   * Commits a los que apunta una fila del árbol, del más reciente al más antiguo: uno por cada repo
+   * que tiene la rama o el tag (HEAD: los separados, en el orden del log).
+   */
+  function tipsOf(key) {
+    if (!data) { return []; }
+    if (key === 'HEAD') {
+      const at = new Map(data.commits.map((c, i) => [c.hash, i]));
+      const pos = h => at.get(h) ?? data.commits.length;
+      return detachedRepos().map(r => r.head.hash).sort((a, b) => pos(a) - pos(b));
+    }
+    const n = data.tree.find(x => x.key === key);
+    return n ? data.refs.filter(r => r.full === n.full && n.repos.includes(r.repo)).sort((a, b) => (b.time || 0) - (a.time || 0)).map(r => r.hash) : [];
+  }
+  /**
+   * Va en el log al commit de una rama o un tag (clave del árbol). Si está en varios repos, al más
+   * reciente y, al repetir, al del siguiente repo (también si a ese no se pudo llegar). Si está
+   * cargado pero no sale en la búsqueda, se quita; si no está cargado, la extensión carga el log
+   * hasta él (sigue en onData) o avisa si lo ocultan los filtros. Con el atajo (opts.shortcut) el
+   * foco se queda en el árbol, para repetir.
+   */
+  function goToTip(key, opts = {}) {
+    const tips = tipsOf(key);
+    if (!tips.length) { return; }
+    const from = tips.includes(missedTip) ? missedTip : selected;
+    const hash = tips[(tips.indexOf(from) + 1) % tips.length];
+    // Con un cambio de filtro en marcha, lo que hay en la lista está a punto de cambiar
+    if (!filterChanging && (indexByHash.has(hash) || data.commits.some(c => c.hash === hash))) {
+      missedTip = null;
+      if (!indexByHash.has(hash)) { clearSearch(); }
+      gotoCommit(hash, { center: true, keepFocus: !!opts.shortcut });
+      return;
+    }
+    revealing = hash;
+    const n = data.tree.find(x => x.key === key);
+    vscode.postMessage({ type: 'revealCommit', hash, name: n ? n.name : 'HEAD' });
+    if (!opts.shortcut) { listEl.focus(); }
   }
   /** El primer commit de la lista que es el HEAD de algún repo. */
   function firstHeadInView() { return view.find(c => headIds.has(c.hash)); }
@@ -2075,6 +2205,8 @@
     const sc = id => (fromTree ? `branches.${id}` : undefined);
 
     return clean([
+      fromTree && { label: 'Go to Branch in Log', sc: sc('goToTip'), act: o => goToTip(r.key, o) },
+      fromTree && { sep: true },
       !isCur && { label: 'Checkout', sc: sc('checkout'), act: act('checkout') },
       { label: `New Branch from '${r.name}'…`, sc: sc('newBranchFrom'), act: act('newBranchFrom') },
       { label: isFavorite(r) ? 'Unmark as Favorite' : 'Mark as Favorite', sc: sc('favorite'), act: () => toggleFavorite(r) },
@@ -2112,6 +2244,7 @@
     const act = action => () => post('tagAction', { action, name: t.name, repos: t.repos });
     const sc = id => (fromTree ? `branches.${id}` : undefined);
     return [
+      ...(fromTree ? [{ label: 'Go to Tag in Log', sc: sc('goToTip'), act: o => goToTip(t.key, o) }, { sep: true }] : []),
       { label: 'Push Tag', sc: sc('pushTag'), act: act('push') },
       { label: 'Copy Tag Name', sc: sc('copyName'), act: () => copyText(t.name) },
       { sep: true },
@@ -2166,6 +2299,7 @@
     ['log.newBranch', 'New Branch…'],
     ['log.newTag', 'New Tag…'],
     ['log.goHead', 'Go to HEAD', 'Ctrl+H'],
+    ['branches.goToTip', 'Go to Branch / Tag in Log', 'Ctrl+H'],
     ['branches.checkout', 'Checkout'],
     ['branches.newBranchFrom', 'New Branch from…'],
     ['branches.favorite', 'Mark / Unmark as Favorite'],
@@ -2233,7 +2367,11 @@
   }
   function shortcutOf(id) {
     const user = (settings && settings.shortcuts) || {};
-    return id in user ? user[id] : (SHORTCUT_DEFAULTS[id] || '');
+    if (id in user) { return user[id]; }
+    const def = SHORTCUT_DEFAULTS[id] || '';
+    // Si el usuario puso esa tecla a otra acción de la misma vista, manda la suya
+    const scope = id.slice(0, id.indexOf('.') + 1);
+    return def && Object.keys(user).some(o => o.startsWith(scope) && user[o] === def) ? '' : def;
   }
   /**
    * Si la pulsación es el atajo de una acción de esta vista, ejecuta su elemento en el
@@ -2247,7 +2385,7 @@
     e.preventDefault();
     e.stopPropagation();
     const it = (items() || []).find(x => x && ids.includes(x.sc));
-    if (it && !it.disabled && it.act) { it.act(); }
+    if (it && !it.disabled && it.act) { it.act({ shortcut: true }); }
     return true;
   }
 
@@ -4473,8 +4611,8 @@
       const sels = selectedRefs();
       if (sels.length > 1) { return multiBranchMenu(sels); }
       if (sels.length === 1) { return sels[0].type === 'tag' ? tagMenu(sels[0], true) : branchMenu(sels[0], true); }
-      // HEAD: solo se puede copiar el nombre de la rama actual
-      return selectedTreeKeys.has('HEAD') ? [{ sc: 'branches.copyName', act: copyBranchNames }] : [];
+      // HEAD: solo se puede ir a él y copiar el nombre de la rama actual
+      return selectedTreeKeys.has('HEAD') ? [{ sc: 'branches.goToTip', act: o => goToTip('HEAD', o) }, { sc: 'branches.copyName', act: copyBranchNames }] : [];
     });
   });
   keyNav(treeEl, { shift: true, enter: n => n.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })) });

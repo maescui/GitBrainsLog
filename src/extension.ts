@@ -211,6 +211,9 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
   /** Número del último 'logFilter' aplicado: va en cada 'data' para que la página sepa si ya lo trae. */
   private logFilterSeq = 0;
   private extraCommits = 0;
+  /** Último commit hasta el que se ha cargado el log ('revealCommit'): va en cada 'data' para que la página sepa si ya lo trae. */
+  private revealed: string | null = null;
+  private readonly revealGen = new Generation();
   private pendingWhileHidden = false;
   /** Contexto jbGit.inEditor de los menús, tal como se mandó por última vez. */
   private inEditorContext?: boolean;
@@ -400,9 +403,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
       this.repos.forEach(r => r.dispose());
       this.repos = roots.map((root, i) => new Repo(i, root));
       this.repos.forEach(r => { void this.watch(r); });
-      this.filterRef = null;
-      this.logFilters = { ...EMPTY_FILTERS };
-      this.extraCommits = 0;
+      this.clearLogFilters();
     }
     this.updateDescription();
     if (!this.repos.length) { this.post({ type: 'noRepo' }); return; }
@@ -488,6 +489,27 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
       .map(r => r.split(path.sep).join('/'));
   }
 
+  /**
+   * Qué recorre git log en cada repo del log, con la rama y los filtros actuales. Lo comparten el log,
+   * la búsqueda y logPosition, que tienen que mirar exactamente los mismos commits.
+   */
+  private logScopes(included = this.includedRepos()) {
+    const f = this.logFilters;
+    return included.flatMap(repo => {
+      const ref = this.refFor(repo);
+      if (ref === null) { return []; }
+      const paths = f.roots.includes(repo.root) ? [] : this.pathsFor(repo);
+      return [{ repo, ref: ref ?? null, filters: { ...f, paths, firstParent: this.firstParent() } }];
+    });
+  }
+
+  /** Quita la rama y todos los filtros del log, que vuelve a su primera página. */
+  private clearLogFilters() {
+    this.filterRef = null;
+    this.logFilters = { ...EMPTY_FILTERS };
+    this.extraCommits = 0;
+  }
+
   /** Ref para git log en un repo según el filtro de rama: undefined = todas, null = el repo no entra. */
   private refFor(repo: Repo): string | null | undefined {
     const f = this.filterRef;
@@ -524,14 +546,9 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
     const reply = (extra: object) => this.post({ type: 'searchResults', q, seq, commits: [], truncated: false, ...extra });
     if (!q || !this.repos.length) { reply({}); return; }
     try {
-      const f = this.logFilters;
       const max = GitLogViewProvider.SEARCH_MAX;
-      const perRepo = await Promise.all(this.includedRepos().map(async repo => {
-        const ref = this.refFor(repo);
-        if (ref === null) { return { repo, commits: [] as LogCommit[], truncated: false }; }
-        const restrict = f.roots.includes(repo.root) ? [] : this.pathsFor(repo);
-        return { repo, ...(await repo.git.searchLog(ref ?? null, q, max, { ...f, paths: restrict, firstParent: this.firstParent() })) };
-      }));
+      const perRepo = await Promise.all(this.logScopes().map(async ({ repo, ref, filters }) =>
+        ({ repo, ...(await repo.git.searchLog(ref, q, max, filters)) })));
       if (this.searchGen.stale(gen)) { return; }
       const all = perRepo.flatMap(p => p.commits.map(c => ({ repo: p.repo, c })))
         .sort((a, b) => b.c.ctime - a.c.ctime || a.repo.idx - b.repo.idx);
@@ -543,6 +560,68 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
       if (!this.searchGen.stale(gen)) { reply({ error: e.message }); }
     }
   }
+
+  /**
+   * Carga el log hasta un commit que puede ser más antiguo que lo cargado, por páginas enteras,
+   * como si se pulsara «Load more» las veces que hagan falta. Es el elegido en una búsqueda o el de
+   * una rama o un tag (`name`): si a este lo ocultan los filtros, se ofrece quitarlos; si no está ni
+   * sin ellos (un tag de un blob), se avisa y no se tocan. Si no está en el log o queda más allá de
+   * REVEAL_MAX, se refresca igual: la página espera esa respuesta.
+   */
+  private async revealCommit(id: unknown, name?: unknown) {
+    const gen = this.revealGen.begin();
+    this.revealed = null;   // un refresco ya en marcha no es la respuesta, aunque antes se cargara hasta este mismo
+    const stale = () => this.revealGen.stale(gen);
+    let needed = 0;
+    try {
+      needed = await this.logPosition(id);
+      if (stale()) { return; }
+      if (!needed && name) {
+        const f = this.logFilters;
+        const filtered = !!(this.filterRef || f.authors.length || f.since || f.until || f.paths.length || f.roots.length);
+        const hidden = filtered && await this.inWholeLog(id);
+        if (stale()) { return; }
+        if (!hidden) {
+          void vscode.window.showInformationMessage(`'${name}' does not point to a commit in the log.`);
+        } else if (await this.confirm(`'${name}' is not in the log with the current filters. Clear the filters?`, 'The Paths, Branch, User and Date filters are removed.', 'Clear Filters') && !stale()) {
+          this.clearLogFilters();
+          needed = await this.logPosition(id);
+        }
+      }
+    } catch (e: any) {
+      // Si git falla no se sabe si está en el log: se enseña el error, sin preguntar por los filtros
+      vscode.window.showErrorMessage(e.message);
+    }
+    if (stale()) { return; }
+    const max = GitLogViewProvider.REVEAL_MAX;
+    if (needed <= max) {
+      const page = commitsPerPage(vscode.workspace.getConfiguration('jbGit'));
+      this.extraCommits = Math.max(this.extraCommits, (Math.ceil(needed / page) - 1) * page);
+    } else if (name) {
+      void vscode.window.showInformationMessage(`'${name}' is more than ${max} commits back in the log. Filter the log by it to see it.`);
+    }
+    this.revealed = String(id);
+    return this.refresh();
+  }
+
+  /** Posición (desde 1) de un commit en el log completo, con la rama y los filtros actuales; 0 si no está. */
+  private async logPosition(id: unknown): Promise<number> {
+    const perRepo = await Promise.all(this.logScopes().map(async ({ repo, ref, filters }) =>
+      ({ repo, commits: await repo.git.getLogOrder(ref, filters), limited: false })));
+    // El mismo orden que el log: con varios repos, sus commits van intercalados por fecha
+    return mergeLogs(perRepo, Infinity).commits.findIndex(({ repo, c }) => repo.id(c.hash) === id) + 1;
+  }
+
+  /** ¿Está el commit en el log de su repo sin ningún filtro? */
+  private async inWholeLog(id: unknown): Promise<boolean> {
+    const d = this.decode(id);
+    if (!d) { return false; }
+    const all = await d.repo.git.getLogOrder(null, { ...EMPTY_FILTERS, firstParent: this.firstParent() });
+    return all.some(c => c.hash === d.hash);
+  }
+
+  /** Como mucho, tantos commits se cargan de golpe para llegar a uno (más bloquearían la página). */
+  private static readonly REVEAL_MAX = 50_000;
 
   async refresh() {
     if (!this.view || !this.ready) { return; }
@@ -570,11 +649,8 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
 
       const f = this.logFilters;
       const filtered = f.authors.length > 0 || !!f.since || !!f.until || f.paths.length > 0;
-      const perRepo = await Promise.all(included.map(async repo => {
-        const ref = this.refFor(repo);
-        if (ref === null) { return { repo, commits: [] as LogCommit[], limited: false }; }
-        const restrict = f.roots.includes(repo.root) ? [] : this.pathsFor(repo);
-        const commits = await repo.git.getLog(ref ?? null, max, { ...f, paths: restrict, firstParent: this.firstParent() });
+      const perRepo = await Promise.all(this.logScopes(included).map(async ({ repo, ref, filters }) => {
+        const commits = await repo.git.getLog(ref, max, filters);
         return { repo, commits, limited: commits.length >= max };
       }));
       if (this.refreshGen.stale(gen)) { return; }
@@ -625,6 +701,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
         logFilterSeq: this.logFilterSeq,
         firstParent: this.firstParent(),
         longEdges: this.longEdges(),
+        revealed: this.revealed,
         hasMore,
         dateFormat: cfg.get<string>('dateFormat', 'absolute'),
         dateFormatPattern: datePattern(cfg),
@@ -961,6 +1038,8 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
       case 'loadMore':
         this.extraCommits += commitsPerPage(vscode.workspace.getConfiguration('jbGit'));
         return this.refresh();
+      case 'revealCommit':
+        return this.guard(() => this.revealCommit(m.hash, m.name));
       case 'selectCommit':
         return this.sendDetails(m.hash, m.base);
       case 'openFileDiff':
@@ -1371,8 +1450,8 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
         if (message === undefined) { return; }
         // Un tag firmado necesita mensaje: si no lo hay, el nombre
         const msg = message.trim() || (sign ? name : '');
-        const args = ['tag', name, hash];
-        if (msg) { args.splice(1, 0, '-m', msg); }
+        // Sin --cleanup, git tag quita las líneas que empiezan por «#» aunque el mensaje vaya con -m
+        const args = ['tag', ...(msg ? ['--cleanup=whitespace', '-m', msg] : []), name, hash];
         return this.exec(repo, args, sign ? `Creating signed tag '${name}'…` : undefined);
       }
     }

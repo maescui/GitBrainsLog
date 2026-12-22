@@ -237,8 +237,9 @@ export function validateSetting(key: string, value: unknown): unknown {
  * repo (así un hijo no puede quedar debajo de su padre aunque las fechas estén desordenadas,
  * p. ej. tras un rebase): en cada paso toma, de entre el siguiente commit de cada repo, el más
  * nuevo (fecha del commit, ctime, o time si no la hay; a igual fecha, el repo de menor índice).
- * Si un repo llegó al límite, se para al bajar de la fecha de su último commit: podrían faltar
- * commits suyos entre medias, y «Load more» los traerá.
+ * Si se acaban los commits de un repo que llegó al límite, se para: el siguiente suyo podría ir
+ * antes que los de los demás, y «Load more» lo traerá. Así el resultado es siempre el principio
+ * del log completo, también con fechas desordenadas (revealCommit cuenta con ello).
  */
 export function mergeLogs<R extends { idx: number }, C extends { time: number; ctime?: number }>(perRepo: { repo: R; commits: C[]; limited: boolean }[], max: number) {
   const total = perRepo.reduce((s, p) => s + p.commits.length, 0);
@@ -246,7 +247,6 @@ export function mergeLogs<R extends { idx: number }, C extends { time: number; c
     return { commits: perRepo.flatMap(p => p.commits.map(c => ({ repo: p.repo, c }))), hasMore: perRepo.some(p => p.limited) };
   }
   const when = (c: C) => c.ctime ?? c.time;
-  const cutoff = Math.max(-Infinity, ...perRepo.filter(p => p.limited && p.commits.length).map(p => when(p.commits[p.commits.length - 1])));
   const at = perRepo.map(() => 0);
   const kept: { repo: R; c: C }[] = [];
   while (kept.length < max) {
@@ -259,10 +259,10 @@ export function mergeLogs<R extends { idx: number }, C extends { time: number; c
       if (when(c) > when(b) || (when(c) === when(b) && perRepo[k].repo.idx < perRepo[best].repo.idx)) { best = k; }
     }
     if (best < 0) { break; }
-    const c = perRepo[best].commits[at[best]];
-    if (when(c) < cutoff) { break; }
-    kept.push({ repo: perRepo[best].repo, c });
+    const { repo, commits, limited } = perRepo[best];
+    kept.push({ repo, c: commits[at[best]] });
     at[best]++;
+    if (limited && at[best] === commits.length) { break; }
   }
   return { commits: kept, hasMore: perRepo.some(p => p.limited) || kept.length < total };
 }

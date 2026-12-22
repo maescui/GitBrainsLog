@@ -5,3 +5,7 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # Sube la versión en package-lock.json y solo toca package.json si su rango no la admite. Con la
+    # estrategia por defecto subía el rango de @types/vscode por encima de engines.vscode, y entonces
+    # vsce se niega a empaquetar la extensión.
+    versioning-strategy: increase-if-necessary

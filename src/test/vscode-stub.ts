@@ -30,6 +30,8 @@ export const stubState = {
   /** Grupos de pestañas del editor (window.tabGroups.all) y las pestañas que se han cerrado. */
   tabGroups: [] as { viewColumn: number; tabs: any[] }[],
   closedTabs: [] as unknown[],
+  /** Lo que contesta el usuario a cada window.showInputBox, en orden (sin nada: cancela). */
+  inputs: [] as string[],
   /** Extensiones instaladas (vscode.extensions.all): { packageJSON, extensionPath }. */
   extensions: [] as { packageJSON: any; extensionPath: string }[],
   /** Tema de color de VS Code (ColorThemeKind: 1 claro, 2 oscuro, 3 alto contraste, 4 alto contraste claro). */
@@ -38,7 +40,7 @@ export const stubState = {
   colorListeners: [] as (() => void)[],
   extensionListeners: [] as (() => void)[],
   reset() {
-    this.folders = []; this.watchers = []; this.errors = []; this.warnings = []; this.infos = []; this.commands = []; this.shown = [];
+    this.folders = []; this.watchers = []; this.errors = []; this.warnings = []; this.infos = []; this.inputs = []; this.commands = []; this.shown = [];
     this.tabGroups = []; this.closedTabs = [];
     this.extensions = []; this.colorKind = 2; this.configListeners = []; this.colorListeners = []; this.extensionListeners = [];
   },
@@ -109,6 +111,7 @@ const stub: any = {
     showErrorMessage: async (m: string) => { stubState.errors.push(m); },
     showWarningMessage: async (m: string) => { stubState.warnings.push(m); },
     showInformationMessage: async (m: string) => { stubState.infos.push(m); },
+    showInputBox: async () => stubState.inputs.shift(),
     withProgress: async (_o: unknown, fn: () => Promise<unknown>) => fn(),
     showTextDocument: async (uri: { fsPath: string }, opts: unknown) => { stubState.shown.push({ path: uri.fsPath, opts }); },
     tabGroups: {

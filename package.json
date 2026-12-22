@@ -289,7 +289,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/vscode": "^1.150.0",
+    "@types/vscode": "^1.85.0",
     "typescript": "^5.4.0"
   }
 }

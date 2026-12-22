@@ -34,6 +34,26 @@ const same = (a: string | undefined, b: string) => assert.equal(path.resolve(a ?
 
 // ---------------------------------------------------------------------------
 
+describe('entorno de las órdenes de git', () => {
+  test('cada orden usa el process.env de ese momento, sin los editores heredados', async () => {
+    const r = TestRepo.init();
+    const keys = ['JBGIT_TEST_ENV', 'GIT_EDITOR', 'GIT_SEQUENCE_EDITOR'];
+    const before = keys.map(k => process.env[k]);
+    try {
+      r.git('config', 'alias.showenv', '!echo "$JBGIT_TEST_ENV|$GIT_EDITOR|$GIT_SEQUENCE_EDITOR|$GIT_TERMINAL_PROMPT"');
+      const git = new Git(r.root);
+      for (const v of ['uno', 'dos']) {
+        process.env.JBGIT_TEST_ENV = v;
+        process.env.GIT_EDITOR = process.env.GIT_SEQUENCE_EDITOR = 'vim';
+        assert.equal((await git.run(['showenv'])).trim(), `${v}|||0`);
+      }
+    } finally {
+      keys.forEach((k, i) => { if (before[i] === undefined) { delete process.env[k]; } else { process.env[k] = before[i]; } });
+      rm(r.root);
+    }
+  });
+});
+
 describe('getLog', () => {
   let r: TestRepo;
   let git: Git;
@@ -273,9 +293,9 @@ describe('getRefs, getRemotes y getRemoteTags (con un remoto)', () => {
   test('rama local con upstream, ahead y behind', async () => {
     const refs = await new Git(r.root).getRefs(['origin', 'team/origin']);
     const main = refs.find(x => x.full === 'refs/heads/main')!;
-    assert.deepEqual(main, { full: 'refs/heads/main', name: 'main', hash: h.local, type: 'local', upstream: 'origin/main', ahead: 1, behind: 1 });
+    assert.deepEqual(main, { full: 'refs/heads/main', name: 'main', hash: h.local, type: 'local', upstream: 'origin/main', ahead: 1, behind: 1, time: Number(r.git('log', '-1', '--format=%ct', h.local)) });
     const fx = refs.find(x => x.full === 'refs/heads/feature/x')!;
-    assert.deepEqual(fx, { full: 'refs/heads/feature/x', name: 'feature/x', hash: h.c1, type: 'local', upstream: 'origin/feature/x' });
+    assert.deepEqual(fx, { full: 'refs/heads/feature/x', name: 'feature/x', hash: h.c1, type: 'local', upstream: 'origin/feature/x', time: Number(r.git('log', '-1', '--format=%ct', h.c1)) });
   });
 
   test('upstream borrado en el remoto ([gone]): sin ahead/behind', async () => {

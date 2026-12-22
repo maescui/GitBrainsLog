@@ -928,18 +928,29 @@ describe('barra del Log (Fetch, Pull, Push): solo en los repos que deja pasar el
   });
 });
 
+describe('New Tag', () => {
+  test('un mensaje que empieza por «#» no se pierde', async () => {
+    const r = newRepo();
+    const p = await open(r.root);
+    stubState.inputs = ['v1', '#123 fix login'];
+    await p.send({ type: 'commitAction', action: 'newTag', hash: `0:${r.head()}` });
+    assert.deepEqual(stubState.errors, []);
+    assert.equal(r.git('tag', '-l', '--format=%(contents:subject)', 'v1').trim(), '#123 fix login');
+  });
+});
+
 describe('búsqueda del log en todo el historial (no solo lo cargado)', () => {
   const TOTAL = 130, LOADED = 100;   // el log carga como mucho 100 (mínimo del ajuste maxCommits)
   const subjectOf = (i: number) => `commit-${String(i).padStart(3, '0')}`;
   /** Un repo con TOTAL commits (git fast-import: al instante), de dos autores que se alternan; el más viejo es el 1. */
-  function bulkRepo(): TestRepo {
+  function bulkRepo(when = (i: number) => 1_700_000_000 + i * 60): TestRepo {
     const r = TestRepo.init();
     cleanup.push(() => rm(r.root));
     let s = '';
     for (let i = 1; i <= TOTAL; i++) {
       const who = i % 2 ? 'Ana García <ana@x.es>' : 'Luis Martín <luis@y.com>';
       const msg = subjectOf(i);
-      s += `commit refs/heads/main\nmark :${i}\nauthor ${who} ${1_700_000_000 + i * 60} +0000\ncommitter ${who} ${1_700_000_000 + i * 60} +0000\n`
+      s += `commit refs/heads/main\nmark :${i}\nauthor ${who} ${when(i)} +0000\ncommitter ${who} ${when(i)} +0000\n`
         + `data ${Buffer.byteLength(msg)}\n${msg}\n${i > 1 ? `from :${i - 1}\n` : ''}\n`;
     }
     execFileSync('git', ['fast-import', '--quiet'], { cwd: r.root, input: s, env: GIT_ENV });
@@ -1005,6 +1016,104 @@ describe('búsqueda del log en todo el historial (no solo lo cargado)', () => {
     await p.send({ type: 'selectCommit', hash: c.hash });
     const d = await p.waitFor('details', { from, pred: m => m.details?.hash === c.hash });
     assert.equal(d.details.subject ?? d.details.message?.split('\n')[0], 'commit-002');
+  });
+
+  test('revealCommit: carga el log, por páginas enteras, hasta un commit que no estaba cargado', async () => {
+    stubConfig.maxCommits = LOADED;
+    const p = await open(bulkRepo().root);
+    const [c] = (await search(p, 'commit-005')).commits;
+    const from = p.posted.length;
+    await p.send({ type: 'revealCommit', hash: c.hash });
+    const d = await p.waitFor('data', { from, pred: m => m.revealed === c.hash });
+    assert.equal(d.commits.length, TOTAL);
+    assert.ok(d.commits.some((x: any) => x.hash === c.hash));
+  });
+
+  test('revealCommit: con varios repos cuenta los commits intercalados de todos', async () => {
+    stubConfig.maxCommits = LOADED;
+    const p = await open(bulkRepo().root, bulkRepo().root);
+    const c = (await search(p, 'commit-020')).commits.find((x: any) => x.repo === 1);
+    const from = p.posted.length;
+    await p.send({ type: 'revealCommit', hash: c.hash });
+    const d = await p.waitFor('data', { from, pred: m => m.revealed === c.hash });
+    assert.ok(d.commits.some((x: any) => x.hash === c.hash));
+  });
+
+  test('revealCommit: con varios repos y fechas desordenadas también llega', async () => {
+    stubConfig.maxCommits = LOADED;
+    // En el primero, el commit 100 tiene el reloj muy atrasado: el otro repo entero va antes que él
+    const a = bulkRepo(i => (i === 100 ? 1_600_000_000 : 1_700_000_000 + i * 60));
+    const b = bulkRepo(i => 1_650_000_000 + i * 60);
+    const p = await open(a.root, b.root);
+    const idx = (lastOf(p, 'data').repos as any[]).find(x => x.root === b.root).idx;
+    const hash = `${idx}:${b.head(':/^commit-100')}`;   // posición 61
+    const from = p.posted.length;
+    await p.send({ type: 'revealCommit', hash, name: 'main' });
+    const d = await p.waitFor('data', { from, pred: m => m.revealed === hash });
+    assert.equal(d.commits.length, LOADED);
+    assert.ok(d.commits.some((x: any) => x.hash === hash));
+  });
+
+  test('revealCommit de un tag que no apunta a un commit: avisa sin ofrecer quitar los filtros', async () => {
+    stubConfig.maxCommits = LOADED;
+    const r = bulkRepo();
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: r.root, env: GIT_ENV, input: 'x\n', encoding: 'utf8' }).trim();
+    r.git('tag', 'clave', blob);
+    const p = await open(r.root);
+    await p.send({ type: 'logFilter', key: 'authors', value: ['Ana García'], seq: 1 });
+    const from = p.posted.length, shown = stubState.infos.length;
+    await p.send({ type: 'revealCommit', hash: `0:${blob}`, name: 'clave' });
+    const d = await p.waitFor('data', { from, pred: m => m.revealed === `0:${blob}` });
+    assert.equal(p.since('confirm', from).length, 0);
+    assert.deepEqual(d.logFilters.authors, ['Ana García']);
+    assert.deepEqual(stubState.infos.slice(shown), ["'clave' does not point to a commit in the log."]);
+  });
+
+  test('revealCommit: si el commit no está en el log, contesta igual y no carga más', async () => {
+    stubConfig.maxCommits = LOADED;
+    const p = await open(bulkRepo().root);
+    const id = `0:${'0'.repeat(40)}`;
+    const from = p.posted.length;
+    await p.send({ type: 'revealCommit', hash: id });
+    const d = await p.waitFor('data', { from, pred: m => m.revealed === id });
+    assert.equal(d.commits.length, LOADED);
+  });
+
+  test('revealCommit: un repo sin commits con el filtro en HEAD no impide llegar a los de otro', async () => {
+    stubConfig.maxCommits = LOADED;
+    const empty = TestRepo.init();
+    cleanup.push(() => rm(empty.root));
+    const r = bulkRepo();
+    const p = await open(r.root, empty.root);
+    await p.send({ type: 'filter', ref: 'HEAD' });
+    const idx = (lastOf(p, 'data').repos as any[]).find(x => x.root === r.root).idx;
+    const hash = `${idx}:${r.head(':/^commit-004')}`;
+    const from = p.posted.length;
+    await p.send({ type: 'revealCommit', hash, name: 'vieja' });
+    const d = await p.waitFor('data', { from, pred: m => m.revealed === hash });
+    assert.ok(d.commits.some((x: any) => x.hash === hash));
+    assert.equal(p.since('confirm', from).length, 0, 'no ofrece quitar los filtros');
+  });
+
+  test('revealCommit de una rama que ocultan los filtros: pregunta, y al aceptar los quita y llega a ella', async () => {
+    stubConfig.maxCommits = LOADED;
+    const r = bulkRepo();
+    const old = r.head(':/^commit-004');
+    r.git('branch', 'vieja', old);
+    const hash = `0:${old}`;
+    for (const ok of [false, true]) {
+      const p = await open(r.root);
+      await p.send({ type: 'logFilter', key: 'authors', value: ['Ana García'], seq: 1 });   // el 4 es de Luis
+      const from = p.posted.length;
+      const done = p.send({ type: 'revealCommit', hash, name: 'vieja' });
+      const c = await p.waitFor('confirm', { from });
+      assert.match(c.heading, /'vieja' is not in the log with the current filters/);
+      await p.send({ type: 'confirmResult', id: c.id, ok, checked: false });
+      await done;
+      const d = await p.waitFor('data', { from, pred: m => m.revealed === hash });
+      assert.equal(d.commits.some((x: any) => x.hash === hash), ok);
+      assert.deepEqual(d.logFilters.authors, ok ? [] : ['Ana García'], 'al cancelar, los filtros se quedan');
+    }
   });
 
   test('varias búsquedas seguidas: solo contesta la última', async () => {

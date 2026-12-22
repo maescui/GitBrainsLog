@@ -27,7 +27,9 @@ http.createServer((req, res) => {
   }
   if (req.url.startsWith('/media/')) { const f = path.join(ROOT, 'media', path.basename(req.url)); res.writeHead(200, { 'content-type': f.endsWith('.css') ? 'text/css' : 'text/javascript' }); return res.end(fs.readFileSync(f)); }
   if (req.url === '/events') { res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }); sse = res; queue.splice(0).forEach(s => res.write(s)); return; }
+  // Solo la propia página: ni otras webs abiertas en el navegador ni (ver listen) otros equipos de la red
+  if (req.url === '/send' && ![`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`].includes(req.headers.origin)) { res.writeHead(403); return res.end(); }
   if (req.url === '/send') { let b = ''; req.on('data', c => b += c); req.on('end', () => { const m = JSON.parse(b); log.push({ dir: 'wv->ext', type: m.type, m }); Promise.resolve(onMsg && onMsg(m)).catch(e => log.push({ err: String(e) })); res.end('ok'); }); return; }
   if (req.url === '/log') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ log, commands: stubState.commands.map(a => [a[0], ...a.slice(1).map(x => x && x.toString ? (typeof x === 'object' ? x.toString() : x) : x)]), errors: stubState.errors })); }
   res.writeHead(404); res.end();
-}).listen(PORT, () => console.log('bridge on', PORT));
+}).listen(PORT, '127.0.0.1', () => console.log('bridge on', PORT));

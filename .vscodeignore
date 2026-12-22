@@ -5,6 +5,8 @@ tsconfig.json
 **/*.map
 out/test/**
 CLAUDE.md
+.claude/**
+install_dev_extension.sh
 .gitignore
 docs/**
 .github/**

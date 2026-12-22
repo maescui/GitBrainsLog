@@ -16,6 +16,7 @@ export interface Ref {
   behind?: number;
   remote?: string;   // solo ramas remotas: origin
   branch?: string;   // solo ramas remotas: main
+  time?: number;     // fecha (committer) del commit al que apunta
 }
 
 /**
@@ -112,8 +113,11 @@ const CONFLICT_XY = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
 // Sin GIT_EDITOR ni GIT_SEQUENCE_EDITOR heredados: mandan sobre los -c core.editor/sequence.editor
 // que pone run(), y con un vim de por medio git se quedaría colgado sin terminal.
-const { GIT_EDITOR: _e, GIT_SEQUENCE_EDITOR: _s, ...INHERITED_ENV } = process.env;
-const GIT_ENV = { ...INHERITED_ENV, GIT_TERMINAL_PROMPT: '0' };
+// Se lee en cada orden: otra extensión (p. ej. direnv) puede cambiar PATH o SSH_AUTH_SOCK con esta ya cargada.
+function gitEnv(): NodeJS.ProcessEnv {
+  const { GIT_EDITOR: _e, GIT_SEQUENCE_EDITOR: _s, ...inherited } = process.env;
+  return { ...inherited, GIT_TERMINAL_PROMPT: '0' };
+}
 
 export class Git {
   constructor(public readonly root: string) {}
@@ -156,7 +160,7 @@ export class Git {
         // Sin terminal, un editor (vim…) dejaría el proceso colgado: mejor que falle. Un -c posterior
         // (p. ej. core.editor=true del rebase interactivo) lo sigue pudiendo cambiar.
         ['-c', 'core.editor=false', ...args],
-        { cwd: this.root, maxBuffer: 256 * 1024 * 1024, encoding: 'utf8', timeout, env: GIT_ENV },
+        { cwd: this.root, maxBuffer: 256 * 1024 * 1024, encoding: 'utf8', timeout, env: gitEnv() },
         (err, stdout, stderr) => {
           if (err) {
             reject(new Error((stderr || err.message).trim()));
@@ -290,17 +294,20 @@ export class Git {
   async getRefs(remotes: string[]): Promise<Ref[]> {
     // El nombre sale de refname quitando el prefijo: %(refname:short) es ambiguo si una rama y
     // un tag se llaman igual («heads/x» / «tags/x») o con una rama local «origin/main»
-    const fmt = ['%(refname)', '%(objectname)', '%(*objectname)', '%(upstream:short)', '%(upstream:track)']
+    const fmt = ['%(refname)', '%(objectname)', '%(*objectname)', '%(upstream:short)', '%(upstream:track)',
+      '%(committerdate:unix)', '%(*committerdate:unix)']
       .join('%1f');
     const out = await this.run(['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes', 'refs/tags']);
     const refs: Ref[] = [];
     for (const line of out.split('\n')) {
       if (!line) { continue; }
-      const [full, obj, peeled, upstream, track] = line.split(FS);
+      const [full, obj, peeled, upstream, track, time, peeledTime] = line.split(FS);
       if (full.startsWith('refs/remotes/') && full.endsWith('/HEAD')) { continue; }
       const type: RefType = full.startsWith('refs/heads/') ? 'local' : full.startsWith('refs/remotes/') ? 'remote' : 'tag';
       const name = full.slice(type === 'local' ? 11 : type === 'remote' ? 13 : 10);
       const ref: Ref = { full, name, hash: peeled || obj, type };
+      const t = Number(peeledTime || time);
+      if (t) { ref.time = t; }
       if (type === 'local' && upstream) {
         ref.upstream = upstream;
         const a = /ahead (\d+)/.exec(track);
@@ -321,6 +328,15 @@ export class Git {
   /** Log en orden de fecha; con ref filtra a esa rama, sin ref muestra todo. */
   async getLog(ref: string | null, max: number, filters: LogFilters = EMPTY_FILTERS): Promise<LogCommit[]> {
     return this.runLog([`--max-count=${max}`], ref, filters, true);
+  }
+
+  /** Hash y fecha de todos los commits del log, en el mismo orden que getLog y sin tope. */
+  async getLogOrder(ref: string | null, filters: LogFilters): Promise<{ hash: string; time: number }[]> {
+    const out = await this.runLogRaw(['log', '--date-order', '--format=%H %ct', ...this.logScope(ref, filters, true)]);
+    return out.split('\n').filter(Boolean).map(l => {
+      const [hash, time] = l.split(' ');
+      return { hash, time: Number(time) };
+    });
   }
 
   /**
@@ -351,17 +367,20 @@ export class Git {
     return args;
   }
 
+  /** Salida de un git log; vacía si la rama no existe (p. ej. recién borrada) o el repo no tiene commits. */
+  private async runLogRaw(args: string[]): Promise<string> {
+    try {
+      return await this.run(args);
+    } catch (e: any) {
+      if (/does not have any commits|bad default revision|unknown revision|bad revision/i.test(e.message)) { return ''; }
+      throw e;
+    }
+  }
+
   /** git log con el formato de LogCommit; `extra` va antes del alcance (--max-count, --grep…). */
   private async runLog(extra: string[], ref: string | null | false, filters: LogFilters, withAuthors: boolean): Promise<LogCommit[]> {
     const args = ['log', '-z', '--date-order', Git.LOG_FORMAT, ...extra, ...this.logScope(ref, filters, withAuthors)];
-    let out: string;
-    try {
-      out = await this.run(args);
-    } catch (e: any) {
-      // Rama inexistente (p. ej. recién borrada) o repo sin commits: log vacío
-      if (/does not have any commits|bad default revision|unknown revision|bad revision/i.test(e.message)) { return []; }
-      throw e;
-    }
+    const out = await this.runLogRaw(args);
     const commits: LogCommit[] = [];
     for (const [hash, parents, author, email, time, ctime, subject] of nulRecords(out, 7)) {
       commits.push({

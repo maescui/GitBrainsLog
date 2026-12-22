@@ -214,6 +214,14 @@ describe('mergeLogs (log de varios repos)', () => {
     assert.deepEqual(r.commits.map(x => x.c.time), [10, 9, 8]);
     assert.equal(r.hasMore, true);
   });
+  test('con fechas desordenadas, una página es siempre el principio del log completo', () => {
+    const a = cs(100, 99, 98, 50, 97, 96, 95), b = cs(94, 93);   // el 50: un commit con el reloj mal
+    const full = mergeLogs([{ repo: R0, commits: a, limited: false }, { repo: R1, commits: b, limited: false }], Infinity).commits.map(x => x.c.time);
+    for (let max = 1; max <= full.length; max++) {
+      const page = mergeLogs([a, b].map((c, i) => ({ repo: [R0, R1][i], commits: c.slice(0, max), limited: c.length >= max })), max);
+      assert.deepEqual(page.commits.map(x => x.c.time), full.slice(0, max), `página de ${max}`);
+    }
+  });
   test('max recorta y marca hasMore', () => {
     const r = mergeLogs([{ repo: R0, commits: cs(4, 2), limited: false }, { repo: R1, commits: cs(3, 1), limited: false }], 3);
     assert.equal(r.commits.length, 3);

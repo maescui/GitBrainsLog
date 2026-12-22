@@ -34,9 +34,9 @@ o en VS Code: *Extensions ▸ ⋯ ▸ Install from VSIX…*
 ### Log
 
 - **Grafo de commits** con un color fijo por rama (el mismo en cada recarga y en todos los repos). La rama principal (`main` o, si no hay, `master`) va siempre en la columna de la izquierda, aunque haya ramas más recientes. Las ramas candidatas y su prioridad se eligen con `jbGit.graphPinnedBranch`; con `jbGit.graphPinBranch` desactivado no se fija ninguna. Las aristas que unen commits muy lejanos se cortan con una flecha que, al pulsarla, salta al otro extremo, como en JetBrains.
-- **Panel de ramas** con Local, Remote y Tags en árbol, indicadores ↑/↓, buscador, ramas favoritas (estrella) y ramas protegidas (candado). Doble clic en una rama filtra el log por ella.
+- **Panel de ramas** con Local, Remote y Tags en árbol, indicadores ↑/↓, buscador, ramas favoritas (estrella) y ramas protegidas (candado). Doble clic en una rama filtra el log por ella, y el punto de mira de cada fila (o Ctrl/Cmd+H) lleva en el log al commit al que apunta la rama o el tag.
 - **Filtros** junto al buscador: *Branch*, *User*, *Date* y *Paths*. Se combinan y filtran en git, así que valen sobre todo el historial.
-- **Búsqueda** por mensaje, autor (nombre o correo) o el principio de un hash, sin distinguir mayúsculas. La hace git sobre **todo el historial** del log (la misma rama, filtros y repos), no solo sobre los commits cargados: no hace falta pulsar *Load more* para encontrarlo.
+- **Búsqueda** por mensaje, autor (nombre o correo) o el principio de un hash, sin distinguir mayúsculas. La hace git sobre **todo el historial** del log (la misma rama, filtros y repos), no solo sobre los commits cargados: no hace falta pulsar *Load more* para encontrarlo. Al borrar la búsqueda, el cursor se queda en el commit que hayas seleccionado, aunque sea más antiguo que lo cargado.
 - **Detalles** del commit seleccionado: archivos cambiados (doble clic abre el diff), mensaje completo, autor y padres enlazados.
 - **Menús contextuales** de commit (Cherry-Pick, Checkout Revision, Reset Current Branch to Here, Revert, Undo Commit, New Branch, New Tag, Create Patch…) y de rama (Checkout, Rebase, Merge, Update, Push, Rename, Delete, Compare…).
 - **Varios commits a la vez**: Ctrl/Cmd+clic o Shift+clic; con dos seleccionados, los detalles muestran los archivos que cambian entre ellos y, con el clic derecho, *Cherry-Pick*, *Compare Versions*, *Squash*, *Fixup* y *Drop* (rebase interactivo sin salir de VS Code).
@@ -92,7 +92,7 @@ Una pestaña de ajustes organizada como la de JetBrains, con buscador: fuente y 
 |---|---|
 | Abrir el panel | Alt+9 (Cmd+9 en macOS) |
 | Log | ↑/↓, PageUp/PageDown, ← hijo, → padre, Ctrl/Cmd+H va al HEAD, Ctrl/Cmd+C copia el hash, Shift+F10 abre el menú |
-| Árboles (ramas, archivos, cambios) | ↑/↓, ← →, Inicio/Fin, Enter, Shift+↑/↓ amplía la selección |
+| Árboles (ramas, archivos, cambios) | ↑/↓, ← →, Inicio/Fin, Enter, Shift+↑/↓ amplía la selección; en las ramas, Ctrl/Cmd+H va a su commit en el log |
 | Caja de commit | Ctrl+Enter |
 | Visores de diferencias | F7 / Shift+F7 |
 
