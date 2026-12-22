@@ -315,6 +315,18 @@ input[type="text"]:focus { border-color: var(--vscode-focusBorder); }
 .tnode .ico-lock { color: var(--muted); margin-left: 2px; }
 .tnode .ico-lock svg { width: 12px; height: 12px; }
 .ico-folder { color: var(--muted); }
+/* Punto de mira (ir al commit de la rama): a la derecha, en la fila bajo el ratón y en la seleccionada */
+.tnode .goto-tip {
+  display: none;
+  width: auto;
+  height: auto;
+  margin-left: auto;
+  padding: 1px;
+  color: inherit;
+  opacity: 0.8;
+}
+.tnode:hover .goto-tip, .tnode.selected .goto-tip { display: flex; }
+.tnode .goto-tip:hover { opacity: 1; }
 
 /* ---------- log ---------- */
 
@@ -477,6 +489,10 @@ input[type="text"]:focus { border-color: var(--vscode-focusBorder); }
 .meta { color: var(--muted); line-height: 1.6; }
 .meta .hash { color: var(--vscode-foreground); }
 .meta a, .meta .link-btn { color: var(--vscode-textLink-foreground); }
+.meta .cmp-commit { margin-top: 4px; }
+.meta .cmp-label { display: inline-block; min-width: 3em; }
+.meta .cmp-subject { color: var(--vscode-foreground); }
+.meta .cmp-by { padding-left: 3em; }
 .meta .refs-line { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 10px; }
 
 /* ---------- menú contextual ---------- */

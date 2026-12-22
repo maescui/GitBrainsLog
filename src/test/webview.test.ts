@@ -383,6 +383,15 @@ describe('atajos de teclado', () => {
     }
   });
 
+  test('shortcutOf: la tecla que puso el usuario gana al valor por defecto de otra acción de la misma vista', () => {
+    const of = (shortcuts: Record<string, string>) => sandbox(MAIN, ['SHORTCUT_ACTIONS', 'SHORTCUT_DEFAULTS', 'shortcutOf'], { settings: { shortcuts } }).shortcutOf;
+    assert.equal(of({})('branches.goToTip'), 'Ctrl+H');
+    const mine = of({ 'branches.checkout': 'Ctrl+H' });
+    assert.equal(mine('branches.checkout'), 'Ctrl+H');
+    assert.equal(mine('branches.goToTip'), '');
+    assert.equal(mine('log.goHead'), 'Ctrl+H', 'en otra vista no molesta');
+  });
+
   test('cada acción de SHORTCUT_ACTIONS aparece en algún menú (sc), y cada sc existe', () => {
     const ids = new Set((sb.SHORTCUT_ACTIONS as string[][]).map(a => a[0]));
     const used = new Set([...MAIN.matchAll(/sc: '([a-zA-Z]+\.[a-zA-Z]+)'/g)].map(m => m[1]));
@@ -901,16 +910,18 @@ describe('búsqueda del log: lo cargado y lo que encuentra git en todo el histor
 
   /** searchNote y onSearchResults con el estado de la página (pre) y sus dependencias simuladas. */
   function page(search = '') {
-    const calls = { applied: 0, selected: [] as string[], posted: [] as any[] };
+    const calls = { applied: 0, selected: [] as string[], centered: [] as string[], posted: [] as any[] };
     const stubs = {
+      centerOn: (h: string) => { calls.centered.push(h); },
       applySearch: () => { calls.applied++; },
       listEl: { scrollTop: 7 },
-      select: (h: string) => { calls.selected.push(h); },
+      onSelect: (h: string) => { calls.selected.push(h); },
       vscode: { postMessage: (m: unknown) => calls.posted.push(m) },
     };
-    const pre = `let search = ${JSON.stringify(search)}, searchHits = null, searchPending = false, searchSeq = 0, searchTimer = 0, selected = null, view = [], indexByHash = new Map();`;
-    const s = sandbox(MAIN, ['searchNote', 'requestSearch', 'onSearchResults'], stubs, pre,
-      ['search', 'searchHits', 'searchPending', 'searchSeq', 'selected', 'view', 'indexByHash']);
+    const pre = `const select = h => { selected = h; onSelect(h); };
+      let search = ${JSON.stringify(search)}, searchHits = null, searchPending = false, searchSeq = 0, searchTimer = 0, selected = null, view = [], indexByHash = new Map(), searchPick = null, pickPending = false, revealing = null, data = null;`;
+    const s = sandbox(MAIN, ['searchNote', 'requestSearch', 'onSearchResults', 'settleSearchSelection', 'selectPickOrFirst', 'setSearchPick', 'acceptSearchSelection'], stubs, pre,
+      ['searchPick', 'pickPending', 'revealing', 'data', 'search', 'searchHits', 'searchPending', 'searchSeq', 'selected', 'view', 'indexByHash']);
     return { ...s, calls, listEl: stubs.listEl };
   }
 
@@ -993,6 +1004,165 @@ describe('búsqueda del log: lo cargado y lo que encuentra git en todo el histor
     first.onSearchResults({ q: 'login', seq: 1, commits: [] });
     assert.deepEqual(first.calls.selected, ['0:f1f1']);
     assert.equal(first.listEl.scrollTop, 0);
+  });
+
+  test('onSearchResults: vuelve al commit elegido si los resultados lo tienen', () => {
+    const p = page('abc');
+    p.set_searchSeq(1); p.set_searchPick({ hash: '0:abc', q: 'abcd' }); p.set_selected('0:otro');
+    p.set_indexByHash(new Map([['0:otro', 0], ['0:abc', 1]]));
+    p.onSearchResults({ q: 'abc', seq: 1, commits: [] });
+    assert.deepEqual(p.calls.selected, ['0:abc']);
+  });
+
+  test('borrar la búsqueda: el commit elegido, si está cargado, queda seleccionado y centrado', () => {
+    const p = page('');
+    p.set_searchPick({ hash: '0:abc', q: 'abc' }); p.set_selected('0:abc'); p.set_data({ hasMore: true });
+    p.set_indexByHash(new Map([['0:abc', 40]]));
+    p.settleSearchSelection();
+    assert.deepEqual(p.calls.centered, ['0:abc']);
+    assert.deepEqual(p.calls.posted, []);
+    assert.equal(p.get_searchPick(), null, 'sin búsqueda ya no hay nada que recordar');
+  });
+
+  test('borrar la búsqueda: si el commit elegido no está cargado, se pide el log hasta él', () => {
+    const p = page('');
+    p.set_searchPick({ hash: '0:abc', q: 'abc' }); p.set_selected('0:otro'); p.set_data({ hasMore: true });
+    p.set_view([commit('f1f1', 'primero')]); p.set_indexByHash(new Map([['0:f1f1', 0]]));
+    p.settleSearchSelection();
+    assert.deepEqual(p.calls.posted, [{ type: 'revealCommit', hash: '0:abc' }]);
+    assert.equal(p.get_revealing(), '0:abc');
+    assert.deepEqual(p.calls.selected, ['0:abc'], 'no salta al primero');
+  });
+
+  test('Enter antes de que conteste git: se elige el resultado cuando llega', () => {
+    const p = page('abcd1234');
+    p.set_searchSeq(1); p.set_searchPending(true); p.set_selected('0:head');
+    p.acceptSearchSelection();
+    assert.equal(p.get_searchPick(), null);
+    p.set_view([commit('abcd1234', 'viejo')]); p.set_indexByHash(new Map([['0:abcd1234', 0]]));
+    p.onSearchResults({ q: 'abcd1234', seq: 1, commits: [] });
+    assert.equal(p.get_searchPick()?.hash, '0:abcd1234');
+    assert.equal(p.get_pickPending(), false);
+  });
+
+  test('sin Enter, el resultado que se selecciona solo no cuenta como elegido', () => {
+    const p = page('abcd1234');
+    p.set_searchSeq(1); p.set_view([commit('abcd1234', 'viejo')]); p.set_indexByHash(new Map([['0:abcd1234', 0]]));
+    p.onSearchResults({ q: 'abcd1234', seq: 1, commits: [] });
+    assert.equal(p.get_searchPick(), null);
+  });
+
+  test('lo elegido se olvida al buscar otra cosa, pero no al acortar el texto', () => {
+    const p = page('abc');
+    p.set_searchPick({ hash: '0:x', q: 'abcd' });
+    p.settleSearchSelection();
+    assert.equal(p.get_searchPick()?.hash, '0:x', 'más corto');
+    p.set_searchSeq(1); p.onSearchResults({ q: 'abc', seq: 1, commits: [] });
+    assert.equal(p.get_searchPick()?.hash, '0:x', 'aunque no salga en los resultados');
+    p.set_search('f00d'); p.settleSearchSelection();
+    assert.equal(p.get_searchPick(), null, 'otro texto');
+  });
+
+  test('al ampliar el texto, lo elegido se olvida solo si ya no sale en los resultados', () => {
+    for (const still of [true, false]) {
+      const p = page('fix login');
+      p.set_searchPick({ hash: '0:x', q: 'fix' }); p.set_searchSeq(1);
+      p.settleSearchSelection();
+      assert.equal(p.get_searchPick()?.hash, '0:x', 'mientras no contesta git, se guarda');
+      p.set_view([commit('y', 'y')]); p.set_indexByHash(new Map([['0:y', 0], ...(still ? [['0:x', 1] as [string, number]] : [])]));
+      p.onSearchResults({ q: 'fix login', seq: 1, commits: [] });
+      assert.equal(p.get_searchPick()?.hash, still ? '0:x' : undefined);
+    }
+  });
+
+  test('borrar la búsqueda sin haber elegido nada: el primero, sin cargar más log', () => {
+    const p = page('');
+    p.set_selected('0:abc'); p.set_data({ hasMore: true });
+    p.set_view([commit('f1f1', 'primero')]); p.set_indexByHash(new Map([['0:f1f1', 0]]));
+    p.settleSearchSelection();
+    assert.deepEqual(p.calls.posted, []);
+    assert.deepEqual(p.calls.selected, ['0:f1f1']);
+  });
+});
+
+describe('ir en el log al commit de una rama (goToTip)', () => {
+  const main = 'refs/heads/main';
+  function page(loaded: string[], search = '', hits = loaded) {
+    const calls = { went: [] as string[], posted: [] as any[], cleared: 0, focused: 0, keepFocus: [] as boolean[] };
+    const stubs = {
+      gotoCommit: (h: string, o: any) => { calls.went.push(h); calls.keepFocus.push(o.keepFocus); },
+      clearSearch: () => { calls.cleared++; },
+      vscode: { postMessage: (m: unknown) => calls.posted.push(m) },
+      listEl: { focus() { calls.focused++; } },
+    };
+    const pre = `let search = ${JSON.stringify(search)}, revealing = null, selected = null, filterChanging = false, missedTip = null;
+      const indexByHash = new Map(${JSON.stringify(hits)}.map((h, i) => [h, i]));
+      const data = { commits: ${JSON.stringify(loaded.map(hash => ({ hash })))}, repos: [{ included: true, head: { hash: '0:hh', branch: '' } }, { included: true, head: { hash: '1:bb', branch: 'main' } }],
+        tree: [{ key: '${main}', full: '${main}', name: 'main', repos: [0, 1] }, { key: '0|refs/tags/v1', full: 'refs/tags/v1', name: 'v1', repos: [0] }],
+        refs: [{ full: '${main}', repo: 0, hash: '0:aa', time: 10 }, { full: '${main}', repo: 1, hash: '1:bb', time: 20 }, { full: 'refs/tags/v1', repo: 0, hash: '0:tt' }, { full: 'refs/tags/v1', repo: 1, hash: '1:tt' }] };`;
+    return { ...sandbox(MAIN, ['detachedRepos', 'tipsOf', 'goToTip'], stubs, pre, ['search', 'revealing', 'selected', 'filterChanging', 'missedTip']), calls };
+  }
+
+  test('commits de cada fila: solo los de sus repos, del más reciente al más antiguo, y HEAD el separado', () => {
+    const p = page([]);
+    assert.deepEqual(p.tipsOf(main), ['1:bb', '0:aa'], 'por fecha, estén o no cargados');
+    assert.deepEqual(p.tipsOf('0|refs/tags/v1'), ['0:tt']);
+    assert.deepEqual(p.tipsOf('HEAD'), ['0:hh']);
+    assert.deepEqual(p.tipsOf('local/feature'), []);
+  });
+
+  test('en varios repos: primero el más reciente y, al repetir, el siguiente', () => {
+    const p = page(['1:bb', '0:aa']);
+    p.goToTip(main); p.set_selected('1:bb');
+    p.goToTip(main); p.set_selected('0:aa');
+    p.goToTip(main);
+    assert.deepEqual(p.calls.went, ['1:bb', '0:aa', '1:bb']);
+    assert.deepEqual(p.calls.posted, []);
+  });
+
+  test('si a uno no se pudo llegar, al repetir pasa al del siguiente repo y luego vuelve a él', () => {
+    const p = page(['0:aa']);
+    p.goToTip(main);
+    assert.equal(p.get_revealing(), '1:bb');
+    p.set_revealing(null); p.set_missedTip('1:bb');   // lo que hace onData si el log llega sin él
+    p.goToTip(main); p.set_selected('0:aa');
+    assert.deepEqual(p.calls.went, ['0:aa']);
+    p.goToTip(main);
+    assert.deepEqual(p.calls.posted.map((m: any) => m.hash), ['1:bb', '1:bb']);
+  });
+
+  test('cargado pero fuera de los resultados: quita la búsqueda y va', () => {
+    const p = page(['0:tt'], 'algo', []);
+    p.goToTip('0|refs/tags/v1');
+    assert.equal(p.calls.cleared, 1);
+    assert.deepEqual(p.calls.went, ['0:tt']);
+  });
+
+  test('con el atajo, el foco se queda en el árbol (para repetir)', () => {
+    const p = page(['1:bb']);
+    p.goToTip(main, { shortcut: true });
+    assert.deepEqual(p.calls.keepFocus, [true]);
+    p.goToTip('0|refs/tags/v1', { shortcut: true });
+    assert.equal(p.calls.focused, 0);
+    p.goToTip(main);
+    assert.deepEqual(p.calls.keepFocus, [true, false]);
+  });
+
+  test('con un cambio de filtro en marcha no se fía de la lista: lo pide a la extensión', () => {
+    const p = page(['0:tt']);
+    p.set_filterChanging(true);
+    p.goToTip('0|refs/tags/v1');
+    assert.deepEqual(p.calls.went, []);
+    assert.equal(p.get_revealing(), '0:tt');
+  });
+
+  test('sin cargar: pide el log hasta él y no toca la búsqueda (quizá no se llegue)', () => {
+    const p = page(['1:bb'], 'algo');
+    p.goToTip('0|refs/tags/v1');
+    assert.equal(p.calls.cleared, 0);
+    assert.equal(p.get_revealing(), '0:tt');
+    assert.deepEqual(p.calls.posted, [{ type: 'revealCommit', hash: '0:tt', name: 'v1' }]);
+    assert.deepEqual(p.calls.went, []);
   });
 });
 
@@ -1210,5 +1380,91 @@ describe('tipos de mensaje (docs/messages.md ↔ código)', () => {
     const dlgTs = read('src/dialog.ts');
     const handled = new Set([...dlgTs.matchAll(/'([a-zA-Z]+)'/g)].map(m => m[1]).concat([...ext.matchAll(/m\?\.type === '([a-zA-Z]+)'/g)].map(m => m[1])));
     assert.deepEqual(minus(dlgSends, handled), []);
+  });
+});
+
+describe('formatDate del log (jbGit.dateFormat)', () => {
+  // media/dateformat.js de verdad, como lo carga el webview antes que main.js, dialog.js y compare.js
+  const DATES = (() => { const w: any = {}; new Function('window', read('media/dateformat.js'))(w); return w.jbDateFormat; })();
+  const make = (data: unknown, jbDateFormat: unknown = DATES) =>
+    sandbox(MAIN, ['formatDate'], { data, jbDateFormat, DEFAULT_DATE_PATTERN: 'dd/MM/yyyy HH:mm', relativeFormat: undefined });
+  const t = new Date(2026, 8, 9, 8, 5).getTime() / 1000;
+
+  test('custom: el patrón de los datos, o el que se pase (vista previa de Settings)', () => {
+    const calls: unknown[][] = [];
+    const fd = make({ dateFormat: 'custom', dateFormatPattern: 'yyyy' }, { format: (p: string, d: Date) => { calls.push([p, d.getTime()]); return `[${p}]`; } });
+    assert.equal(fd.formatDate(t), '[yyyy]');
+    assert.deepEqual(calls[0], ['yyyy', t * 1000]);
+    assert.equal(fd.formatDate(t, 'custom', 'HH:mm'), '[HH:mm]');
+  });
+
+  test('custom sin patrón: el de por defecto', () => {
+    const fd = make({ dateFormat: 'custom', dateFormatPattern: '' }, { format: (p: string) => p });
+    assert.equal(fd.formatDate(t), 'dd/MM/yyyy HH:mm');
+  });
+
+  test('absolute (y sin datos) no usa el patrón', () => {
+    const fd = make({ dateFormat: 'absolute', dateFormatPattern: 'yyyy' }, { ...DATES, format: () => assert.fail('no debía usar el patrón') });
+    assert.equal(fd.formatDate(t), '09/09/2026, 08:05');
+    assert.equal(make(null).formatDate(t), '09/09/2026, 08:05');
+  });
+
+  test('absolute: siempre dd/MM/yyyy, HH:mm (día primero, 24 horas), sea cual sea el idioma', () => {
+    const fd = make({ dateFormat: 'absolute' });
+    assert.equal(fd.formatDate(new Date(2026, 10, 26, 18, 40).getTime() / 1000), '26/11/2026, 18:40');
+    assert.equal(fd.formatDate(new Date(2026, 11, 28, 22, 58).getTime() / 1000), '28/12/2026, 22:58');
+    assert.equal(fd.formatDate(new Date(2026, 0, 1, 0, 5).getTime() / 1000), '01/01/2026, 00:05');
+  });
+
+  test('relative: hace poco, en el idioma; a partir de 30 días, la absoluta', () => {
+    const fd = make({ dateFormat: 'relative' });
+    const now = Date.now() / 1000;
+    assert.equal(fd.formatDate(now - 2 * 3600), new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(-2, 'hour'));
+    assert.equal(fd.formatDate(t), '09/09/2026, 08:05');
+  });
+
+  // Un idioma de mentira en el que la fecha más larga es la de un lunes de octubre (como
+  // «poniedziałek … październik» en polaco), que no es ninguna de las fechas fijas
+  const width = (measured: string[] = []) => {
+    const longest = 'x'.repeat(40);
+    const jbDateFormat = { format: (_p: string, d: Date) => (d.getMonth() === 9 && d.getDay() === 1 ? longest : 'x') };
+    const ctx = { font: '', measureText: (s: string) => { measured.push(s); return { width: s.length }; } };
+    return sandbox(MAIN, ['dateColumnWidth', 'formatDate'], {
+      data: { dateFormat: 'custom', dateFormatPattern: 'EEEE d MMMM' }, jbDateFormat, DEFAULT_DATE_PATTERN: 'dd/MM/yyyy HH:mm', FS: 13,
+      relativeFormat: undefined, dateCtx: undefined, dateWidths: new Map(),
+      document: { createElement: () => ({ getContext: () => ctx }), body: {} },
+      getComputedStyle: () => ({ fontFamily: 'x' }),
+    });
+  };
+
+  test('columna Date con patrón: mide todos los meses con todos los días de la semana', () => {
+    assert.equal(width().dateColumnWidth(), 40 + 22);
+  });
+
+  test('columna Date: con el mismo formato y la misma letra no se vuelve a medir', () => {
+    const measured: string[] = [];
+    const fd = width(measured);
+    const first = fd.dateColumnWidth();
+    const n = measured.length;
+    assert.ok(n > 0);
+    assert.equal(fd.dateColumnWidth(), first);
+    assert.equal(measured.length, n, 'la segunda vez sale de la caché');
+    fd.dateColumnWidth('custom', 'd/M');
+    assert.ok(measured.length > n, 'con otro patrón sí se mide');
+  });
+
+  test('Push y Compare: la fecha absoluta de dateformat.js, como el Log', () => {
+    for (const file of ['media/dialog.js', 'media/compare.js']) {
+      const fd = sandbox(read(file), ['formatDate'], { jbDateFormat: DATES });
+      assert.equal(fd.formatDate(new Date(2026, 10, 26, 18, 40).getTime() / 1000), '26/11/2026, 18:40', file);
+    }
+  });
+
+  test('Push y Compare cargan dateformat.js antes que su script', () => {
+    for (const file of ['src/dialog.ts', 'src/compare.ts']) {
+      const src = read(file);
+      assert.match(src, /joinPath\(media, 'dateformat\.js'\)/, file);
+      assert.ok(src.indexOf('src="${dates}"') < src.indexOf('src="${js}"'), file);
+    }
   });
 });
